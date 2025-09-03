@@ -1,6 +1,9 @@
-// Detección facial: cejas, ojos, boca – OpenCV.js + MediaPipe FaceMesh
+// Detección facial: cejas, ojos (movimiento), boca – OpenCV.js + MediaPipe FaceMesh
 // - Boca robusta con MAR (alto/ancho), suavizado EMA e histéresis
+// - Ojos: movimiento izquierda/derecha mediante iris
 // - Contadores por gesto (flanco ascendente + cooldown)
+// - Envío en “tiempo real” a MockAPI (POST al iniciar, PATCH con throttle)
+// - En la DB: parpadeo = OJOS MOVIÉNDOSE (izq/der), cejas = cejas elevadas, boca = boca abierta
 
 const ui = {
   video: document.getElementById('video'),
@@ -20,6 +23,121 @@ const ui = {
   btnStop:  document.getElementById('btnStop'),
 };
 
+/* ======================= MockAPI (URL correcta aab4) ======================= */
+const API_URL = "https://68b89969b71540504328aab4.mockapi.io/api/v1/gestos";
+
+let dbId = null;
+let lastUpdateTs = 0;
+let pendingUpdate = false;
+const MIN_UPDATE_MS = 500; // throttle para “tiempo real”
+const ENABLE_API_LOGS = true;
+
+function log(...args){ if (ENABLE_API_LOGS) console.log('[MockAPI]', ...args); }
+function logErr(...args){ console.error('[MockAPI]', ...args); }
+
+async function safeParse(res){
+  const ct = res.headers.get('content-type') || '';
+  const txt = await res.text();            // leemos el cuerpo una sola vez
+  if (!txt) return null;                   // 204 o vacío
+  if (ct.includes('application/json')) {
+    try { return JSON.parse(txt); } catch(e) {
+      logErr('JSON parse error:', e, 'body:', txt);
+      return txt;
+    }
+  }
+  return txt; // puede ser HTML/texto
+}
+
+async function dbCreateSession(){
+  try{
+    const payload = {
+      parpadeo: 0,  // parpadeo = ojos moviéndose
+      cejas: 0,
+      boca: 0,
+      fecha_hora: new Date().toISOString() // opcional
+    };
+
+    const res = await fetch(API_URL, {
+      method: 'POST',
+      headers: {'Content-Type':'application/json'},
+      body: JSON.stringify(payload)
+    });
+
+    const data = await safeParse(res);
+    if (!res.ok) {
+      logErr('POST failed', res.status, data);
+      return;
+    }
+    if (!data || !data.id) {
+      logErr('POST ok pero sin id en la respuesta:', data);
+      return;
+    }
+    dbId = data.id;
+    log('POST ok → id:', dbId);
+  }catch(e){
+    logErr('POST error:', e);
+  }
+}
+
+async function dbUpdate(){
+  if(!dbId) { console.log('[MockAPI] Skip update: no dbId'); return; }
+  try{
+    const body = {
+      parpadeo: counts.eyes,     // parpadeo = ojos moviéndose
+      cejas:    counts.eyebrow,
+      boca:     counts.mouth,
+      fecha_hora: new Date().toISOString()
+    };
+
+    const res = await fetch(`${API_URL}/${dbId}`, {
+      method: 'PUT',                    // ⬅️  CAMBIA AQUÍ
+      mode: 'cors',                     // opcional (por claridad)
+      headers: { 'Content-Type':'application/json' },
+      body: JSON.stringify(body)
+    });
+
+    const txt  = await res.text();
+    const data = txt ? JSON.parse(txt) : null;
+    if (!res.ok) {
+      console.error('[MockAPI] PUT failed', res.status, data || txt);
+      if (res.status === 404) {         // si borraste el registro en el panel
+        dbId = null;
+        await dbCreateSession();        // vuelve a crearlo
+      }
+      return;
+    }
+    console.log('[MockAPI] PUT ok', data);
+  }catch(e){
+    console.error('[MockAPI] PUT error:', e);
+  }
+}
+
+function scheduleDbUpdate(){
+  const now = Date.now();
+  const delta = now - lastUpdateTs;
+  if(delta >= MIN_UPDATE_MS){
+    lastUpdateTs = now;
+    dbUpdate();
+  }else{
+    if (pendingUpdate) return;
+    pendingUpdate = true;
+    setTimeout(()=>{
+      pendingUpdate = false;
+      lastUpdateTs = Date.now();
+      dbUpdate();
+    }, MIN_UPDATE_MS - delta);
+  }
+}
+
+// (Opcional) atrapa errores globales para verlos en consola
+window.addEventListener('unhandledrejection', e => {
+  logErr('Unhandled promise rejection:', e.reason || e);
+});
+window.addEventListener('error', e => {
+  logErr('Window error:', e.message || e);
+});
+
+/* ============================== App / Detección ============================= */
 let camera = null;
 let running = false;
 let calibrated = false;
@@ -29,42 +147,43 @@ const CALIB_REQUIRED = 60; // ~2s a 30fps
 // Baselines/umbrales dinámicos (se calibran al inicio)
 const baseline = {
   browEye:   null, // distancia ceja–párpado
-  mouthOpen: null, // distancia vertical labios (legacy, opcional)
+  mouthOpen: null, // alto de boca (legacy)
   mouthMAR:  null, // MAR basal (alto/ancho de boca)
-  irisRatioL: 0.5, // 0..1 posición horizontal ojo izq
-  irisRatioR: 0.5, // 0..1 posición horizontal ojo der
+  irisRatioL: 0.5,
+  irisRatioR: 0.5,
 };
 
 // Umbrales
 const thresholds = {
   // Cejas
-  browRaiseFactor: 1.15, // >15% respecto a neutro
+  browRaiseFactor: 1.15,
 
-  // Ojos
-  eyeMoveDelta: 0.15,    // desviación de iris desde el centro basal
+  // Ojos (movimiento horizontal)
+  eyeMoveDelta: 0.15,
 
-  // Boca (MAR) — combinamos absolutos + relativos al MAR basal (histéresis)
-  mouthOpenMAR:  0.34, // abrir (absoluto)
-  mouthCloseMAR: 0.27, // cerrar (absoluto)
-  mouthOpenMARFactor:  1.60, // abrir relativo a MAR basal
-  mouthCloseMARFactor: 1.30, // cerrar relativo a MAR basal
+  // Boca (MAR) — histéresis (absolutos + relativos)
+  mouthOpenMAR:  0.34,  // abrir
+  mouthCloseMAR: 0.27,  // cerrar
+  mouthOpenMARFactor:  1.60,
+  mouthCloseMARFactor: 1.30,
 };
 
-// Suavizado temporal del MAR
-let marEMA = null;        // Exponential Moving Average del MAR
-const MAR_ALPHA = 0.4;    // 0.2–0.5 razonable
+let marEMA = null;      // suavizado para MAR
+const MAR_ALPHA = 0.4;
 
-// Índices útiles de FaceMesh
-// Ojo izq: corners 33 (externo), 133 (interno); párpado sup 159
-// Ojo der: corners 362 (externo), 263 (interno); párpado sup 386
-// Cejas aprox: 70 (izq), 300 (der)
-// Labios: 13 (sup), 14 (inf), 61 (izq), 291 (der)
+// Índices FaceMesh
 const IDX = {
+  // Ojos
   L_OUT: 33, L_IN: 133, R_OUT: 362, R_IN: 263,
   L_UP: 159, R_UP: 386,
+
+  // Cejas
   BROW_L: 70, BROW_R: 300,
+
+  // Labios
   LIP_TOP: 13, LIP_BOTTOM: 14, LIP_L: 61, LIP_R: 291,
-  // Iris (con refineLandmarks)
+
+  // Iris
   L_IRIS: [468,469,470,471,472], R_IRIS: [473,474,475,476,477]
 };
 
@@ -81,22 +200,27 @@ function setBadge(el, text, active){
   el.classList.toggle('bg-live', !!active);
   el.classList.toggle('bg-idle', !active);
 }
-function incCount(labelEl, value){ labelEl.textContent = String(value); }
+function incCount(labelEl, value){ if(labelEl) labelEl.textContent = String(value); }
 
 // Contadores + estados + cooldown
 const counts = { eyebrow: 0, eyes: 0, mouth: 0 };
 const state  = { eyebrow: false, eyes: false, mouth: false };
 const lastTs = { eyebrow: 0, eyes: 0, mouth: 0 };
-const COOLDOWN_MS = 500;
+const COOLDOWN_MS = 300;
+
+function onIncrement(){ scheduleDbUpdate(); }
 
 function maybeCount(key, isActive){
   const now = performance.now();
   if (isActive && !state[key] && (now - lastTs[key] > COOLDOWN_MS)) {
     counts[key] += 1;
     lastTs[key] = now;
+
     if (key === 'eyebrow') incCount(ui.eyebrowCount, counts[key]);
     if (key === 'eyes')    incCount(ui.eyesCount,    counts[key]);
     if (key === 'mouth')   incCount(ui.mouthCount,   counts[key]);
+
+    onIncrement(); // envía a MockAPI (throttleado)
   }
   state[key] = isActive;
 }
@@ -107,12 +231,10 @@ function drawMesh(ctx, landmarks, width, height){
   ctx.clearRect(0,0,width,height);
   ctx.drawImage(ui.video, 0, 0, width, height);
 
-  // Tesselado completo
   if (typeof drawConnectors === 'function' && typeof FACEMESH_TESSELATION !== 'undefined') {
     drawConnectors(ctx, landmarks, FACEMESH_TESSELATION, { color: '#ffd800', lineWidth: 1 });
   }
 
-  // Puntos principales (más visibles)
   ctx.fillStyle = '#ffd800';
   for(const p of landmarks){
     const x = p.x * width, y = p.y * height;
@@ -125,52 +247,51 @@ function drawMesh(ctx, landmarks, width, height){
 function computeDetections(landmarks){
   const L = landmarks;
 
-  // --- Métricas base ---
+  // ---- Métricas ----
   // Cejas
   const dL = dist(L[IDX.BROW_L], L[IDX.L_UP]);
   const dR = dist(L[IDX.BROW_R], L[IDX.R_UP]);
   const browEye = (dL + dR) / 2;
 
-  // Boca
-  const mouthV = dist(L[IDX.LIP_TOP], L[IDX.LIP_BOTTOM]); // alto
-  const mouthW = dist(L[IDX.LIP_L],   L[IDX.LIP_R]);      // ancho
-  const marRaw = mouthW > 1e-6 ? (mouthV / mouthW) : 0;   // MAR
+  // Boca (MAR)
+  const mouthV = dist(L[IDX.LIP_TOP], L[IDX.LIP_BOTTOM]);  // alto
+  const mouthW = dist(L[IDX.LIP_L],   L[IDX.LIP_R]);       // ancho
+  const marRaw = mouthW > 1e-6 ? (mouthV / mouthW) : 0;
 
-  // Ojos (iris)
+  // Ojos: movimiento horizontal con iris
   const irisL = avgPoint(IDX.L_IRIS.map(i=>L[i]));
   const irisR = avgPoint(IDX.R_IRIS.map(i=>L[i]));
   const ratioL = (irisL.x - L[IDX.L_OUT].x) / (L[IDX.L_IN].x - L[IDX.L_OUT].x);
   const ratioR = (irisR.x - L[IDX.R_OUT].x) / (L[IDX.R_IN].x - L[IDX.R_OUT].x);
 
   if(!calibrated){
-    // Calibración (promedios incrementales)
+    // Calibración
     calibFrames++;
-    baseline.browEye   = baseline.browEye   == null ? browEye : lerp(baseline.browEye, browEye, 1/calibFrames);
-    baseline.mouthOpen = baseline.mouthOpen == null ? mouthV  : lerp(baseline.mouthOpen, mouthV,  1/calibFrames);
-    baseline.mouthMAR  = baseline.mouthMAR  == null ? marRaw  : lerp(baseline.mouthMAR,  marRaw,  1/calibFrames);
+    baseline.browEye    = baseline.browEye   == null ? browEye : lerp(baseline.browEye, browEye, 1/calibFrames);
+    baseline.mouthOpen  = baseline.mouthOpen == null ? mouthV  : lerp(baseline.mouthOpen, mouthV,  1/calibFrames);
+    baseline.mouthMAR   = baseline.mouthMAR  == null ? marRaw  : lerp(baseline.mouthMAR,  marRaw,  1/calibFrames);
     baseline.irisRatioL = lerp(baseline.irisRatioL, ratioL, 0.2);
     baseline.irisRatioR = lerp(baseline.irisRatioR, ratioR, 0.2);
 
     if(calibFrames >= CALIB_REQUIRED){
       calibrated = true;
-      marEMA = baseline.mouthMAR; // arrancar EMA cerca del basal
+      marEMA = baseline.mouthMAR;
       ui.calibrationInfo.classList.replace('alert-secondary','alert-success');
       ui.calibrationInfo.innerHTML = '<strong>Calibración completa.</strong> ¡Puedes empezar a gesticular!';
     }
-    return; // no emitir detecciones hasta calibrar
+    return;
   }
 
-  // --- (Opcional) filtro por pose: si cara muy de perfil/lejos, evita boca abierta ---
-  const eyeSpan = dist(L[IDX.L_OUT], L[IDX.R_IN]); // referencia de escala/pose
-  const poseWeird = eyeSpan < 0.12; // ajusta 0.10–0.16 según tu cámara
-  // -------------------------------------------------------------------------------
+  // (Opcional) filtro por pose (si se va muy de lado, evita falsos en boca)
+  const eyeSpan = dist(L[IDX.L_OUT], L[IDX.R_IN] || L[IDX.L_OUT]); // R_IN existe en índices? usamos corners opuestos si no
+  const poseWeird = eyeSpan < 0.12;
 
-  // --- Cejas ---
+  // ---- Cejas ----
   const eyebrowRaised = browEye > baseline.browEye * thresholds.browRaiseFactor;
   setBadge(ui.eyebrowState, eyebrowRaised ? 'Sí' : 'No', eyebrowRaised);
   maybeCount('eyebrow', eyebrowRaised);
 
-  // --- Ojos (izq/der) ---
+  // ---- Ojos (movimiento izquierda/derecha) ----
   let eyesText = 'Centro';
   if(ratioL < baseline.irisRatioL - thresholds.eyeMoveDelta &&
      ratioR < baseline.irisRatioR - thresholds.eyeMoveDelta) eyesText = 'Izquierda';
@@ -179,26 +300,18 @@ function computeDetections(landmarks){
   setBadge(ui.eyesState, eyesText, eyesText !== 'Centro');
   maybeCount('eyes', eyesText !== 'Centro');
 
-  // --- Boca (MAR + EMA + histéresis) ---
-  // Suavizado
+  // ---- Boca (MAR + EMA + histéresis) ----
   marEMA = (marEMA == null) ? marRaw : (marEMA + MAR_ALPHA * (marRaw - marEMA));
-
-  // Umbrales combinados (absolutos vs relativos al basal)
   const openThr  = Math.max(thresholds.mouthOpenMAR,  baseline.mouthMAR * thresholds.mouthOpenMARFactor);
   const closeThr = Math.max(thresholds.mouthCloseMAR, baseline.mouthMAR * thresholds.mouthCloseMARFactor);
-
   let mouthOpen;
   if (poseWeird) {
-    // Si la pose es rara, fuerza a cerrado (evita falsos)
     mouthOpen = false;
   } else if (!state.mouth) {
-    // flanco ascendente: exige umbral alto
     mouthOpen = marEMA > openThr;
   } else {
-    // mantener abierto hasta bajar del umbral más bajo
     mouthOpen = marEMA > closeThr;
   }
-
   setBadge(ui.mouthState, mouthOpen ? 'Abierta' : 'Cerrada', mouthOpen);
   maybeCount('mouth', mouthOpen);
 }
@@ -226,7 +339,7 @@ function resetCountersUI(){
   incCount(ui.mouthCount, 0);
 }
 
-function start(){
+async function start(){
   if(running) return;
   running = true; calibrated = false; calibFrames = 0;
 
@@ -236,15 +349,16 @@ function start(){
   lastTs.eyebrow = lastTs.eyes = lastTs.mouth = 0;
   marEMA = null;
   resetCountersUI();
-
   setStatus('Iniciando cámara…');
+
+  await dbCreateSession(); // crea registro en MockAPI
 
   const faceMesh = new FaceMesh({
     locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`
   });
   faceMesh.setOptions({
     maxNumFaces: 1,
-    refineLandmarks: true, // activa iris
+    refineLandmarks: true,
     minDetectionConfidence: 0.5,
     minTrackingConfidence: 0.5
   });
